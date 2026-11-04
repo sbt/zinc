@@ -241,6 +241,75 @@ class IncrementalCompilerSpec extends BaseCompilerSpec {
       } finally comp.close()
   }
 
+  /**
+   * sbt/zinc#476: Bar and Providers change together. Foo sits between them, and its class file
+   * still has the dealiased old return type, so Bar compiles only once Foo is rebuilt.
+   */
+  private val issue476Sources = Seq(
+    StringVirtualFile("A.scala", "trait A { def a = 1 }"),
+    StringVirtualFile("B.scala", "trait B { def b = 1.0 }"),
+    StringVirtualFile(
+      "Providers.scala",
+      "trait Provider { type Operations = A }; object Providers { type SomeProvider = Provider }"
+    ),
+    StringVirtualFile(
+      "Foo.scala",
+      "object Foo { def provide: Providers.type#SomeProvider#Operations = ??? }"
+    ),
+    StringVirtualFile("Bar.scala", "object Bar { Foo.provide.a }"),
+  )
+  private val issue476Changed = Seq(
+    StringVirtualFile(
+      "Providers.scala",
+      "trait Provider { type Operations = B }; object Providers { type SomeProvider = Provider }"
+    ),
+    StringVirtualFile("Bar.scala", "object Bar { Foo.provide.b }"),
+  )
+  private def issue476Edit(sources: Seq[VirtualFile]) =
+    sources.map(s => issue476Changed.find(_.id == s.id).getOrElse(s))
+
+  it should "not expand the first round's invalidation when oneHopInvalidation is off" in withTmpDir {
+    tmp =>
+      val comp0 = VirtualSubproject(tmp.toPath / "p1").setup.createCompiler()
+      val comp = comp0.copy(incOptions = comp0.incOptions.withOneHopInvalidation(false))
+      try {
+        comp.compile(issue476Sources: _*)
+        assertThrows[CompileFailed](comp.compile(issue476Edit(issue476Sources): _*))
+      } finally comp.close()
+  }
+
+  it should "still fail after retrying when the error is genuine" in withTmpDir { tmp =>
+    val comp = VirtualSubproject(tmp.toPath / "p1").setup.createCompiler()
+    try {
+      val bogus = StringVirtualFile("Bar.scala", "object Bar { Foo.provide.nope }")
+      comp.compile(issue476Sources: _*)
+      val e = intercept[CompileFailed] {
+        comp.compile(issue476Edit(issue476Sources).map(s => if (s.id == bogus.id) bogus else s): _*)
+      }
+      val messages = e.problems.toList.map(_.message)
+      assert(
+        messages.exists(_.contains("value nope is not a member of B")),
+        s"expected the error from the retry, against the new alias B: $messages"
+      )
+    } finally comp.close()
+  }
+
+  it should "announce early output at most once per compile" in withTmpDir { tmp =>
+    val comp = VirtualSubproject(tmp.toPath / "p1").setup.createCompiler()
+    try {
+      val a = StringVirtualFile("A.scala", "class A { def b: B = new B }")
+      val b = StringVirtualFile("B.scala", "class B extends A")
+      val b2 = StringVirtualFile("B.scala", "class B extends A { override def nope = 1 }")
+      comp.compile(a, b)
+      val before = comp.earlyOutputsWritten
+      assertThrows[CompileFailed](comp.compile(a, b2))
+      assert(
+        comp.earlyOutputsWritten - before <= 1,
+        s"early output announced ${comp.earlyOutputsWritten - before} times"
+      )
+    } finally comp.close()
+  }
+
   it should "emit SourceInfos when incremental compilation fails" in withTmpDir {
     tmp =>
       val project = VirtualSubproject(tmp.toPath / "p1")
