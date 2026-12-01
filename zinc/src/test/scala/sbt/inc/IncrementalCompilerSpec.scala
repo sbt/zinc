@@ -14,7 +14,14 @@ package sbt.inc
 import sbt.internal.inc._
 import sbt.io.IO.{ withTemporaryDirectory => withTmpDir }
 import sbt.io.syntax._
-import xsbti.compile.{ AnalysisStore, CompileAnalysis, DefaultExternalHooks, Inputs, Output }
+import xsbti.compile.{
+  AnalysisStore,
+  CompileAnalysis,
+  DefaultExternalHooks,
+  Inputs,
+  Output,
+  PreviousResult
+}
 import java.util.Optional
 
 import xsbti.VirtualFile
@@ -40,6 +47,25 @@ class IncrementalCompilerSpec extends BaseCompilerSpec {
       val result2 = comp.doCompile(_.withPreviousResult(comp.zinc.previousResult(result)))
       assert(!result2.hasModified)
     } finally comp.close()
+  }
+
+  it should "recompile a product that was stamped absent and is still missing" in withTmpDir {
+    tmp =>
+      val classes = Seq(SourceFiles.Good, SourceFiles.Foo)
+      val comp = ProjectSetup.simple(tmp.toPath, classes).createCompiler()
+      try {
+        val result = comp.doCompile()
+        val analysis = result.analysis.asInstanceOf[Analysis]
+        val classFile = comp.output / "pkg" / "Good$.class"
+        val product = analysis.stamps.allProducts.find(_.id.endsWith("Good$.class")).get
+        val absent = analysis.copy(stamps = analysis.stamps.markProduct(product, EmptyStamp))
+        java.nio.file.Files.delete(classFile)
+        val previous =
+          PreviousResult.of(Optional.of[CompileAnalysis](absent), Optional.of(result.setup))
+        val result2 = comp.doCompile(_.withPreviousResult(previous))
+        assert(result2.hasModified)
+        assertExists(classFile)
+      } finally comp.close()
   }
 
   it should "honour Lookup#shouldDoEarlyOutput" in withTmpDir { tmp =>
