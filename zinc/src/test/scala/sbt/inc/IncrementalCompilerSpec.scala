@@ -16,7 +16,14 @@ import hedgehog.runner.*
 import sbt.internal.inc.*
 import sbt.io.IO.withTemporaryDirectory as withTmpDir
 import sbt.io.syntax.*
-import xsbti.compile.{ AnalysisStore, CompileAnalysis, DefaultExternalHooks, Inputs, Output }
+import xsbti.compile.{
+  AnalysisStore,
+  CompileAnalysis,
+  DefaultExternalHooks,
+  Inputs,
+  Output,
+  PreviousResult
+}
 import java.util.Optional
 import xsbti.VirtualFile
 import HedgehogSupport.{ assertThrows, intercept }
@@ -26,6 +33,7 @@ object IncrementalCompilerSpec extends Properties with BaseCompilerSpec:
   override def tests: List[Test] = List(
     example("incremental compiler should compile", compiles),
     example("not compile anything if source has not changed", noChange),
+    example("recompile a product that was stamped absent and is still missing", absentProduct),
     example("honour Lookup#shouldDoEarlyOutput", shouldDoEarlyOutput),
     example("compile Java code", compileJava),
     example("compile all Java code", compileAllJava),
@@ -74,6 +82,22 @@ object IncrementalCompilerSpec extends Properties with BaseCompilerSpec:
       val result = comp.doCompile()
       val result2 = comp.doCompile(_.withPreviousResult(comp.zinc.previousResult(result)))
       Result.assert(!result2.hasModified)
+    }
+  }
+
+  private def absentProduct: Result = withTmpDir { tmp =>
+    val classes = Seq(SourceFiles.Good, SourceFiles.Foo)
+    withCompiler(ProjectSetup.simple(tmp.toPath, classes).createCompiler()) { comp =>
+      val result = comp.doCompile()
+      val analysis = result.analysis.asInstanceOf[Analysis]
+      val classFile = comp.output / "pkg" / "Good$.class"
+      val product = analysis.stamps.allProducts.find(_.id.endsWith("Good$.class")).get
+      val absent = analysis.copy(stamps = analysis.stamps.markProduct(product, EmptyStamp))
+      java.nio.file.Files.delete(classFile)
+      val previous =
+        PreviousResult.of(Optional.of[CompileAnalysis](absent), Optional.of(result.setup))
+      val result2 = comp.doCompile(_.withPreviousResult(previous))
+      Result.all(List(Result.assert(result2.hasModified), assertExists(classFile)))
     }
   }
 

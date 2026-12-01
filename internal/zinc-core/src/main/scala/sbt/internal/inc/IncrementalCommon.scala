@@ -429,7 +429,9 @@ private[inc] abstract class IncrementalCommon(
         new ParVector(previous.allProducts.toVector)
           .filter(p =>
             // println(s"removedProducts? $p")
-            !equivS.equiv(previous.product(p), stamps.product(p))
+            val before = previous.product(p)
+            val now = stamps.product(p)
+            !equivS.equiv(before, now) || (before.eq(EmptyStamp) && now.eq(EmptyStamp))
           )
           .toVector
           .toSet
