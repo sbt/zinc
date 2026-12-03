@@ -21,6 +21,7 @@ import java.util.{ Optional, ServiceLoader }
 import sbt.util.{ InterfaceUtil, Logger }
 import sbt.io.syntax.*
 import sbt.internal.inc.classpath.ClassLoaderCache
+import sbt.internal.inc.javac.JavaCompiler as ZincJavaCompiler
 import sbt.internal.util.ManagedLogger
 import xsbti.{
   AnalysisCallback,
@@ -428,7 +429,6 @@ object AnalyzingCompiler:
       val toBeZipped = outputDir.allPaths.pair(relativeTo(outputDir), errorIfNone = false)
       zip(toBeZipped, targetJar, Some(0L))
 
-    // Handle the compilation failure of the Scala compiler.
     def handleCompilationError(compilation: => Unit) =
       try compilation
       catch
@@ -450,10 +450,35 @@ object AnalyzingCompiler:
         log.info(msg)
         val start = System.currentTimeMillis
         handleCompilationError {
-          val scalaLibraryJars = compiler.scalaInstance.libraryJars
           val restClasspath = xsbtiJars.toSeq ++ sourceJars
-          val classpath = scalaLibraryJars.map(_.toPath) ++ restClasspath
-          compiler(sourceFiles, classpath.toIndexedSeq, outputDirectory.toPath, "-nowarn" :: Nil)
+          val (javaSources, scalaSources) =
+            sourceFiles.partition(_.getFileName.toString.endsWith(".java"))
+          val output = outputDirectory.toPath
+          if scalaSources.nonEmpty then
+            val classpath = compiler.scalaInstance.libraryJars.map(_.toPath) ++ restClasspath
+            compiler(sourceFiles, classpath.toIndexedSeq, output, "-nowarn" :: Nil)
+          if javaSources.nonEmpty then
+            val classpath =
+              (output +: restClasspath) ++ compiler.scalaInstance.allJars.map(_.toPath)
+            val options = Array("-nowarn", "-classpath", CompilerArguments.absString(classpath))
+            val reporter =
+              ReporterManager.getReporter(log, ReporterManager.getDefaultReporterConfig)
+            val javac = ZincJavaCompiler.local.getOrElse(ZincJavaCompiler.fork())
+            val success = javac.run(
+              javaSources.map(PlainVirtualFile(_)).toArray,
+              options,
+              CompileOutput(output),
+              IncToolOptions.of(Optional.empty[ClassFileManager](), false),
+              reporter,
+              log
+            )
+            if !success then
+              throw new CompileFailed(
+                options,
+                "javac returned non-zero exit code",
+                reporter.problems()
+              )
+          end if
 
           val end = (System.currentTimeMillis - start) / 1000.0
           log.info(s"  Compilation completed in ${end}s.")
