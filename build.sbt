@@ -247,6 +247,13 @@ lazy val zinc = (projectMatrix in (zincRootPath / "zinc"))
           compilerBridgeScala3Bin / Compile / externalDependencyClasspath,
           "compilerBridge3Bin"
         )(bin => converter.toPath(bin.toList.head.data).toFile),
+        mapBuildInfoKey(
+          compilerBridgeScala3Sources / scalaVersion,
+          "bridgeSourceVersion"
+        )(identity),
+        mapBuildInfoKey(compilerBridgeScala3Sources / update, "bridgeSourceArtifacts")(
+          _.matching(configurationFilter(Compile.name)).toList
+        ),
         mapBuildInfoKey(compilerInterface.jvm(false) / Compile / packageBin, "compilerInterface")(
           converter.toPath(_).toFile
         ),
@@ -523,6 +530,14 @@ lazy val compilerBridgeScala3Bin = (project in internalPath / "compilerBridgeSca
     autoScalaLibrary := false,
     scalaVersion := scala3ForBridge,
     libraryDependencies += scala3BinaryBridge,
+  )
+lazy val compilerBridgeScala3Sources = (project in internalPath / "compilerBridgeScala3Sources")
+  .settings(
+    publish / skip := true,
+    autoScalaLibrary := false,
+    scalaVersion := "3.8.3",
+    libraryDependencies += ("org.scala-lang" % "scala3-sbt-bridge" % scalaVersion.value)
+      .classifier("sources"),
   )
 
 /**
