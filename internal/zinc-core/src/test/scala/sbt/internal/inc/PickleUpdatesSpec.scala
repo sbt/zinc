@@ -15,7 +15,7 @@ import hedgehog.{ sbt as _, * }
 import hedgehog.runner.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{ Files, Path }
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{ AtomicInteger, AtomicReference }
 import java.util.jar.JarOutputStream
 import java.util.zip.{ ZipEntry, ZipFile }
 import sbt.util.Logger
@@ -49,7 +49,15 @@ object PickleUpdatesSpec extends Properties:
     example("leave alone pickles without an index when scalac reports no phase", noIndex),
     example("announce the early output when Scala 3 wrote the pickles", wrote),
     example("merge no pickles from a jar without an index", writeIfComplete),
-    example("announce no early output while a pickle of an earlier compile is lost", nextCompile),
+    example(
+      "announce no early output while a pickle of an earlier compile is lost",
+      nextCompile(copyFull = false)
+    ),
+    example(
+      "wait for a lost pickle when the build tool copies the full analysis to the early store",
+      nextCompile(copyFull = true)
+    ),
+    example("announce no early output from a no-op compile while a pickle is lost", noOp),
     example("announce the early output once the source of a lost pickle is gone", sourceGone),
   )
 
@@ -92,13 +100,35 @@ object PickleUpdatesSpec extends Properties:
     val classes: Path = dir.resolve("classes")
     val converter = MappedFileConverter.empty
     private val contents = AtomicReference(Option.empty[AnalysisContents])
+    private val gets = AtomicInteger(0)
+
+    val setup: MiniSetup = MiniSetup.of(
+      CompileOutput(classes),
+      MiniOptions.of(Array(), Array(), Array()),
+      "3.9.0",
+      CompileOrder.Mixed,
+      true,
+      Array()
+    )
 
     val store: XAnalysisStore = new XAnalysisStore:
-      override def get() = contents.get.toJava
+      override def get() =
+        gets.incrementAndGet()
+        contents.get.toJava
       override def unsafeGet() = contents.get.get
       override def set(written: AnalysisContents) = contents.set(Some(written))
 
     def analysis: Option[AnalysisContents] = contents.get
+
+    /** How many times the early analysis was read. */
+    def reads: Int = gets.get
+
+    /** What sbt does with `exportPipelining` after every compile, for the sake of macros. */
+    def copyFull(analysis: Analysis): Unit =
+      val apis = APIs.empty.markInternalAPI("J", APIs.emptyAnalyzedClass)
+      contents.set(Some(AnalysisContents.create(analysis.copy(apis = apis), setup)))
+
+    def left: Set[String] = jar.getParent.toFile.list.toSet
 
     def source(name: String): VirtualFile = converter.toVirtualFile(dir.resolve(s"$name.scala"))
 
@@ -123,7 +153,7 @@ object PickleUpdatesSpec extends Properties:
   /** One compile with early output into the early jar. */
   private final class Compile(val early: Early):
     val earlyJar: Path = early.jar
-    val pickleUpdates = PickleUpdates(Some(earlyJar), Some(early.store))
+    val pickleUpdates = PickleUpdates(Some(earlyJar))
     private val announcements = AtomicReference(List.empty[Boolean])
     private val writers = AtomicReference(List.empty[JarOutputStream])
     private val output = CompileOutput(early.classes)
@@ -137,14 +167,7 @@ object PickleUpdatesSpec extends Properties:
       (_, _) => None,
       Stamps.timeWrapBinaryStamps(early.converter),
       IncOptions.of(),
-      MiniSetup.of(
-        output,
-        MiniOptions.of(Array(), Array(), Array()),
-        "3.9.0",
-        CompileOrder.Mixed,
-        true,
-        Array()
-      ),
+      early.setup,
       early.converter,
       EarlyLookup,
       output,
@@ -158,6 +181,8 @@ object PickleUpdatesSpec extends Properties:
     )
 
     def announced: List[Boolean] = announcements.get
+
+    def lastCompileWroteEarlyOutput: Boolean = builder.lastCompileWroteEarlyOutput
 
     /** Runs a cycle whose compiler is `scalac`, and gives the jar it had for its pickles. */
     def cycle(continue: Boolean, merged: Analysis)(scalac: AnalysisCallback => Unit): Path =
@@ -200,7 +225,7 @@ object PickleUpdatesSpec extends Properties:
     def earlyAnalysisEmpty: Result =
       early.analysis.map(_.getAnalysis) ==== Some(Analysis.empty)
 
-    def left: Set[String] = earlyJar.getParent.toFile.list.toSet
+    def left: Set[String] = early.left
 
     private def handler(continue: Boolean, merged: Analysis) =
       new Incremental.IncrementalCallback(ClassFileManager.deleteImmediately(Array())):
@@ -222,12 +247,14 @@ object PickleUpdatesSpec extends Properties:
     finally compile.end()
   }
 
-  /** A compile of one cycle, whose compiler is `scalac`: what it announced. */
+  /** A compile of one cycle, whose compiler is `scalac`, and whose result is `merged`. */
   private def compile(early: Early, merged: Analysis)(
       scalac: (Compile, AnalysisCallback) => Unit
   ): List[Boolean] =
     val c = Compile(early)
-    try c.cycle(continue = false, merged)(scalac(c, _))
+    try
+      c.cycle(continue = false, merged)(scalac(c, _))
+      c.pickleUpdates.record(merged)
     finally c.end()
     c.announced
 
@@ -332,26 +359,55 @@ object PickleUpdatesSpec extends Properties:
       c.writing(callback, "J.tasty" -> "j2")
     }
 
-  private def nextCompile: Result = withTempDir { dir =>
+  /** With `copyFull`, the build tool copies the full analysis to the early store between compiles. */
+  private def nextCompile(copyFull: Boolean): Result = withTempDir { dir =>
     val early = Early(dir)
     val both = early.produces("J", "K")
+    def compiled(name: String, pickle: String): List[Boolean] =
+      if copyFull then early.copyFull(both)
+      compile(early, both) { (c, callback) =>
+        c.compiling(callback, name)
+        c.wrote(callback, s"$name.tasty" -> pickle)
+      }
     val lost = lostJ(early)
-    val other = compile(early, both) { (c, callback) =>
-      c.compiling(callback, "K")
-      c.wrote(callback, "K.tasty" -> "k")
-    }
+    val recorded = early.left
+    val other = compiled("K", "k")
     val stale = contents(early.jar)
-    val again = compile(early, both) { (c, callback) =>
+    val again = compiled("J", "j3")
+    Result.all(
+      List(
+        lost ==== List(false),
+        recorded ==== Set("early.jar", "early.jar.lost"),
+        stale ==== List("J.tasty" -> "j1", "K.tasty" -> "k"),
+        other ==== List(false),
+        again ==== List(true),
+        contents(early.jar) ==== List("J.tasty" -> "j3", "K.tasty" -> "k"),
+        early.left ==== Set("early.jar"),
+      )
+    )
+  }
+
+  private def noOp: Result = withTempDir { dir =>
+    val early = Early(dir)
+    val both = early.produces("J", "K")
+    def noOpWrote(): Boolean =
+      early.copyFull(both)
+      val c = Compile(early)
+      try c.lastCompileWroteEarlyOutput
+      finally c.end()
+    lostJ(early)
+    val readsBefore = early.reads
+    val whileLost = noOpWrote()
+    val readsWhileLost = early.reads - readsBefore
+    compile(early, both) { (c, callback) =>
       c.compiling(callback, "J")
       c.wrote(callback, "J.tasty" -> "j3")
     }
     Result.all(
       List(
-        lost ==== List(false),
-        stale ==== List("J.tasty" -> "j1", "K.tasty" -> "k"),
-        other ==== List(false),
-        again ==== List(true),
-        contents(early.jar) ==== List("J.tasty" -> "j3", "K.tasty" -> "k"),
+        Result.assert(!whileLost).log("a no-op compile announced the stale early output"),
+        readsWhileLost ==== 0,
+        Result.assert(noOpWrote()).log("a no-op compile announced nothing once J was merged"),
       )
     )
   }

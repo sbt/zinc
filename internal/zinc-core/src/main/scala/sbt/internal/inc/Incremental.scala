@@ -168,14 +168,14 @@ object Incremental:
     val currentStamper = Stamps.initial(stamper)
 
     val earlyJar = extractEarlyJar(earlyOutput)
-    val pickleUpdates = PickleUpdates(earlyJar, earlyAnalysisStore)
+    val pickleUpdates = PickleUpdates(earlyJar)
     val earlyRollback = EarlyOutputRollback(earlyJar, earlyAnalysisStore, currentSetup)
 
     val profiler = options.externalHooks.getInvalidationProfiler
     val runProfiler = new AdaptedRunProfiler(profiler.profileRun)
     val incremental: IncrementalCommon = new IncrementalNameHashing(log, options, runProfiler)
     try
-      incrementalCompile(
+      val (modified, analysis) = incrementalCompile(
         sources,
         converter,
         lookup,
@@ -212,6 +212,8 @@ object Incremental:
         log,
         () => earlyRollback.wroteEarlyOutput,
       )(using Equiv.universal)
+      pickleUpdates.record(analysis)
+      (modified, analysis)
     catch
       case e: Throwable =>
         earlyRollback.rollback(log)
@@ -274,7 +276,7 @@ object Incremental:
       outputJarContent,
       earlyOutput,
       earlyAnalysisStore,
-      PickleUpdates(None, None),
+      PickleUpdates(None),
       (_, _) => false,
       progress,
       log
@@ -704,7 +706,8 @@ end EarlyOutputRollback
  * be deleted or replaced while another thread has it open.
  *
  * The early jar then holds the pickles that an earlier compile wrote for the sources of that cycle,
- * until a cycle of this compile or of a later one merges theirs. `lostBefore` are those sources.
+ * until a cycle of this compile or of a later one merges theirs. `lostBefore` are those sources,
+ * which the last compile recorded next to the early jar.
  */
 private[inc] final class PickleUpdates private (earlyJar: Option[Path], lostBefore: Set[String]):
   private var jars: List[Path] = earlyJar.map(created).toList
@@ -713,6 +716,9 @@ private[inc] final class PickleUpdates private (earlyJar: Option[Path], lostBefo
 
   /** The early jar, and the jar for the pickles of the cycle that starts now. */
   def jarPair: Option[(Path, Path)] = synchronized(earlyJar.zip(jars.headOption))
+
+  /** Whether the early jar lacks pickles that an earlier compile lost. */
+  def lostEarlier: Boolean = lostBefore.nonEmpty
 
   /**
    * Whether the early jar lacks pickles once it gets those of `compiled`: a cycle of this compile
@@ -736,6 +742,20 @@ private[inc] final class PickleUpdates private (earlyJar: Option[Path], lostBefo
   /** The early jar got the pickles of `compiled`. */
   def merged(compiled: Set[String]): Unit = synchronized(lostSources --= compiled)
 
+  /**
+   * Records, for the next compile, the sources of `analysis`, the result of this compile, whose
+   * pickles the early jar lacks. Not in the early analysis: a build tool may write another one
+   * there, as sbt does with `exportPipelining`. A failed compile restores the early jar, and leaves
+   * the record of the last compile.
+   */
+  def record(analysis: Analysis): Unit =
+    for jar <- earlyJar do
+      val lost = lostIn(analysis)
+      val file = PickleUpdates.lostFile(jar)
+      if lost != lostBefore then
+        if lost.isEmpty then Files.deleteIfExists(file)
+        else Files.write(file, lost.toList.sorted.asJava)
+
   /** Deletes the jars, except one that another thread still has open on Windows. */
   def delete(): Unit = synchronized(jars).foreach(jar => IO.delete(jar.toFile))
 
@@ -747,27 +767,13 @@ private[inc] final class PickleUpdates private (earlyJar: Option[Path], lostBefo
 end PickleUpdates
 
 private[inc] object PickleUpdates:
-  /** `earlyAnalysisStore` holds the [[unannounced]] early analysis of the last compile, if any. */
-  def apply(earlyJar: Option[Path], earlyAnalysisStore: Option[XAnalysisStore]): PickleUpdates =
-    new PickleUpdates(earlyJar, earlyAnalysisStore.toList.flatMap(lostSources).toSet)
+  /** Reads what the last compile [[PickleUpdates.record recorded]], which is usually nothing. */
+  def apply(earlyJar: Option[Path]): PickleUpdates =
+    val lost = earlyJar.map(lostFile).filter(Files.exists(_))
+    new PickleUpdates(earlyJar, lost.toList.flatMap(Files.readAllLines(_).asScala).toSet)
 
-  /**
-   * The early analysis of a compile that announced no early output. It has no APIs, and the
-   * stamps of only the sources in `lost`: the next compile reads from it the pickles to wait for.
-   * A compile that announces early output writes an early analysis without stamps.
-   */
-  def unannounced(lost: Set[String]): Analysis =
-    val stamps =
-      lost.foldLeft(Stamps.empty)((s, id) => s.markSource(VirtualFileRef.of(id), EmptyStamp))
-    Analysis.empty.copy(stamps = stamps)
-
-  /** None from a store that the build tool only writes to, whose `get` throws. */
-  private def lostSources(store: XAnalysisStore): Set[String] =
-    try
-      store.get.toScala.map(_.getAnalysis) match
-        case Some(a: Analysis) => a.stamps.allSources.map(_.id).toSet
-        case _                 => Set.empty
-    catch case NonFatal(_) => Set.empty
+  /** The file that lists the sources whose pickles `earlyJar` lacks, if any does. */
+  def lostFile(earlyJar: Path): Path = earlyJar.resolveSibling(s"${earlyJar.getFileName}.lost")
 end PickleUpdates
 
 /**
@@ -862,12 +868,14 @@ private object AnalysisCallback:
 
     /**
      * A compile that writes no early output leaves an empty early analysis, see
-     * `AnalysisCallback.getCycleResultOnce`. The early output on disk is then stale.
+     * `AnalysisCallback.getCycleResultOnce`. The early output on disk is then stale. So it is
+     * while pickles are lost, even if the build tool wrote a full early analysis since.
      */
     def lastCompileWroteEarlyOutput: Boolean =
-      earlyAnalysisStore.forall(_.get.toScala.exists(_.getAnalysis match
-        case a: Analysis => a.apis.internal.nonEmpty
-        case _           => false))
+      !pickleUpdates.lostEarlier &&
+        earlyAnalysisStore.forall(_.get.toScala.exists(_.getAnalysis match
+          case a: Analysis => a.apis.internal.nonEmpty
+          case _           => false))
 
     private def buildImpl(
         incHandlerOpt: Option[Incremental.IncrementalCallback],
@@ -1318,8 +1326,7 @@ private final class AnalysisCallback(
       // Only the last cycle announces that there is no early output. The empty early analysis
       // marks the early output on disk as stale, see `Builder.lastCompileWroteEarlyOutput`.
       if earlyOutput.isDefined && !result.continue && !writtenEarlyArtifacts then
-        val early = PickleUpdates.unannounced(pickleUpdates.lostIn(result.analysis))
-        earlyAnalysisStore.foreach(_.set(AnalysisContents.create(early, earlySetup)))
+        earlyAnalysisStore.foreach(_.set(AnalysisContents.create(Analysis.empty, earlySetup)))
         progress.foreach(_.afterEarlyOutput(false))
       result
     else
