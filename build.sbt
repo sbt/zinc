@@ -535,7 +535,7 @@ lazy val compilerBridgeScala3Sources = (project in internalPath / "compilerBridg
   .settings(
     publish / skip := true,
     autoScalaLibrary := false,
-    scalaVersion := "3.8.3",
+    scalaVersion := "3.10.1",
     libraryDependencies += ("org.scala-lang" % "scala3-sbt-bridge" % scalaVersion.value)
       .classifier("sources"),
   )
