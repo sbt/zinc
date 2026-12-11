@@ -29,6 +29,7 @@ public class BasicVirtualFileRef implements VirtualFileRef {
     public boolean equals(Object o) {
         if (this == o) return true;
         if (!(o instanceof BasicVirtualFileRef)) return false;
+        if (o instanceof BasicHashedVirtualFileRef) return false;
         BasicVirtualFileRef that = (BasicVirtualFileRef) o;
         return Objects.equals(id, that.id);
     }

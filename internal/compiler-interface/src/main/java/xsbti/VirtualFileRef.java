@@ -17,8 +17,8 @@ package xsbti;
  * that are tied to filesystem-related capabilities, <code>VirtualFileRef</code>
  * is designed to be a less-capable pointer to an object whose
  * main feature is having a path-like identity.
- * The equality is expected to be implemented using the equality
- * of the <code>id()</code> alone. See {@link BasicVirtualFileRef}.
+ * {@link BasicVirtualFileRef} compares references by ID. {@link BasicHashedVirtualFileRef}
+ * compares ID, content hash, and size and is only equal to other references of its kind.
  *
  * <p>{@link VirtualFile}, a subtype of <code>VirtualFileRef</code>
  * supports minimally viable file-like opration needed for compilation.
