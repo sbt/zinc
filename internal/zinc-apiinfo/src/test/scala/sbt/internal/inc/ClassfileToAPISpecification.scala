@@ -16,10 +16,13 @@ package inc
 import hedgehog.{ sbt as _, * }
 import hedgehog.runner.*
 import java.io.File
+import java.net.URLClassLoader
+import scala.util.Using
 import sbt.internal.inc.classfile.{ JavaCompilerForUnitTesting, Parser }
 import sbt.io.IO
 import sbt.util.Logger
-import xsbt.api.HashAPI
+import xsbt.api.{ HashAPI, NameHashing }
+import xsbti.UseScope
 import xsbti.api.{ ClassLike, DefinitionType }
 
 object ClassfileToAPISpecification extends Properties:
@@ -41,6 +44,7 @@ object ClassfileToAPISpecification extends Properties:
     property("parse every parameter of a well-formed method descriptor", propMethodArity),
     example("detect generic Signature changes that share an erased descriptor", genericSignature),
     example("detect static final constant value changes", constantValue),
+    example("adding an enum constant changes the enum's name hash", enumCases),
     example("detect checked-exception (throws) changes", checkedException),
     example("detect added or removed declared annotations", declaredAnnotations),
     property("hash method signatures equally exactly when they are equal", propSignatureHash)
@@ -225,6 +229,24 @@ object ClassfileToAPISpecification extends Properties:
     val b = sampleApis(temp, "b", "public class Sample { public static final int X = 2; }")
     Result.diff(hashAll(a), hashAll(b))(_ != _)
   }
+
+  private def enumCases: Result = IO.withTemporaryDirectory: temp =>
+    def extract(dir: String, constants: String) =
+      val source = s"public enum Sample { $constants; Sample() { throw new AssertionError(); } }"
+      val parsed = compileSample(temp, dir, source)
+      Using.resource(new URLClassLoader(Array(new File(temp, dir).toURI.toURL))): loader =>
+        val reflected = ClassToAPI(Seq(loader.loadClass("Sample")))
+        List(parsed, reflected.find(_.definitionType == DefinitionType.ClassDef).get)
+    val before = extract("a", "LOW, HIGH {}")
+    val after = extract("b", "LOW, MEDIUM, HIGH {}")
+    Result.all(for
+      (a, b) <- before.zip(after)
+      scope <- List(UseScope.Default, UseScope.PatMatTarget)
+    yield
+      val hashing = new NameHashing(optimizedSealed = scope == UseScope.PatMatTarget)
+      def hash(c: ClassLike) =
+        hashing.nameHashes(c).find(h => h.name == "Sample" && h.scope == scope)
+      Result.diff(hash(a), hash(b))((x, y) => x.nonEmpty && y.nonEmpty && x != y))
 
   // P2 (exceptions): adding a checked exception changes the Java contract (callers must handle it),
   // even though the descriptor is unchanged, so the hash must change.
