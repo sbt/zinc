@@ -371,7 +371,7 @@ lazy val zincBenchmarks = (projectMatrix in internalPath / "zinc-benchmarks")
     name := "Benchmarks of Zinc and the compiler bridge",
     libraryDependencies ++= Seq(
       "org.eclipse.jgit" % "org.eclipse.jgit" % "7.8.1.202611041320-r",
-      "net.openhft" % "affinity" % "2026.2",
+      "net.openhft" % "affinity" % "2026.3",
     ),
     Test / javaOptions ++= List("-Xmx600M", "-Xms600M"),
     Test / run / mainClass := Some("xsbt.GlobalBenchmarkSetup"),
