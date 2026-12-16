@@ -32,7 +32,7 @@ import sbt.util.Logger
  * the result slots into the same analysis. Member types are erased (from JVM descriptors), but
  * generic signatures, checked exceptions, and declared annotations are folded in conservatively (raw
  * `Signature` string / `throws` and annotation *type* names — not annotation element values), so a
- * change to any of them still changes the hash. Enum children, type parameters, and inherited
+ * change to any of them still changes the hash. Type parameters and inherited
  * members are not modelled — see the "Phase 2" scope in docs/design/classfile-based-java-api.md. The
  * output need not match the reflection-derived API byte-for-byte; it only needs to be deterministic
  * and to change when the class's public shape changes.
@@ -40,6 +40,7 @@ import sbt.util.Logger
 object ClassfileToAPI:
   import api.DefinitionType.{ ClassDef, Module, Trait }
 
+  private final val ACC_ENUM = 0x4000
   private val noAnnotations = new Array[api.Annotation](0)
   private val noTypeParameters = new Array[api.TypeParameter](0)
   private val noTypes = new Array[api.Type](0)
@@ -125,6 +126,14 @@ object ClassfileToAPI:
     // dots would mis-split nested classes (e.g. "pkg.Outer.Inner").
     val enclPkg = ClassToAPI.packageAndName(cf.className)._1
     val mods = ClassToAPI.modifiers(cf.accessFlags)
+    val isEnum = (cf.accessFlags & ACC_ENUM) != 0 && cf.superClassName == "java.lang.Enum"
+    val classMods = if isEnum then ClassToAPI.modifiers(cf.accessFlags, isSealed = true) else mods
+    val children =
+      if isEnum then
+        val constants =
+          cf.fields.iterator.filter(f => (f.accessFlags & ACC_ENUM) != 0).flatMap(_.name)
+        ClassToAPI.enumChildren(name, constants)
+      else noTypes
     val acc = ClassToAPI.access(cf.accessFlags, enclPkg)
     val isInterface = Modifier.isInterface(cf.accessFlags)
     val tpe = if isInterface then Trait else ClassDef
@@ -161,13 +170,13 @@ object ClassfileToAPI:
     val cls = api.ClassLike.of(
       name,
       acc,
-      mods,
+      classMods,
       classAnnots,
       tpe,
       strict(ClassToAPI.Empty),
       strict(instanceStructure),
       noStrings,
-      noTypes,
+      children,
       topLevel,
       noTypeParameters
     )
