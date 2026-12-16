@@ -86,7 +86,9 @@ private class MAPIs(
   def removeInternal(removeClasses: Iterable[String]): APIs =
     new MAPIs(internal -- removeClasses, external)
   def filterExt(keep: String => Boolean): APIs =
-    new MAPIs(internal, external.filterKeys(keep).toMap)
+    // Not `filterKeys(keep).toMap`: on Scala 2.12 that is a lazy view, which retains `keep` (and
+    // through it the relations of the previous analysis) and stacks up on every incremental compile.
+    new MAPIs(internal, external.filter { case (className, _) => keep(className) })
 
   def internalAPI(className: String) = getAPI(internal, className)
   def externalAPI(ext: String) = getAPI(external, ext)
