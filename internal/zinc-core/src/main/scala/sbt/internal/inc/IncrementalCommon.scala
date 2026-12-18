@@ -413,7 +413,9 @@ private[inc] abstract class IncrementalCommon(
         new ParVector(previous.allProducts.toVector)
           .filter(p => {
             // println(s"removedProducts? $p")
-            !equivS.equiv(previous.product(p), stamps.product(p))
+            val before = previous.product(p)
+            val now = stamps.product(p)
+            !equivS.equiv(before, now) || (before.eq(EmptyStamp) && now.eq(EmptyStamp))
           })
           .toVector
           .toSet
@@ -846,6 +848,18 @@ object IncrementalCommon {
       all(start, dependencies(start))
     }
     visited.toSet
+  }
+
+  /**
+   * Unchanged classes that depend on an invalidated class and that an invalidated class depends
+   * on. Their class files may be stale in a way the invalidated sources cannot compile against.
+   */
+  def bridgingClasses(relations: Relations, invalidated: Set[String]): Set[String] = {
+    val memberRef = relations.memberRef.internal
+    val inheritance = relations.inheritance.internal
+    val dependencies = invalidated.flatMap(c => memberRef.forward(c) ++ inheritance.forward(c))
+    val dependents = invalidated.flatMap(c => memberRef.reverse(c) ++ inheritance.reverse(c))
+    dependencies.intersect(dependents) -- invalidated
   }
 
   /**

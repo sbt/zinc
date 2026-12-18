@@ -215,7 +215,8 @@ object Incremental {
         outputJarContent,
         earlyOutput,
         progress,
-        log
+        log,
+        () => earlyRollback.wroteEarlyOutput
       )(Equiv.universal)
     } catch {
       case e: Throwable =>
@@ -324,6 +325,7 @@ object Incremental {
    * @param options  Incremental compilation options
    * @param outputJarContent Object that holds cached content of output jar
    * @param profiler An implementation of an invalidation profiler, empty by default.
+   * @param earlyOutputWritten Whether this compile already wrote early output.
    * @param equivS  The means of testing whether two "Stamps" are the same.
    * @return
    *         A flag of whether or not compilation completed successfully, and the resulting dependency analysis object.
@@ -349,6 +351,48 @@ object Incremental {
       earlyOutput: Option[Output],
       progress: Option[CompileProgress],
       log: sbt.util.Logger
+  )(implicit equivS: Equiv[XStamp]): (Boolean, Analysis) =
+    incrementalCompile(
+      sources,
+      converter,
+      lookup,
+      previous0,
+      current,
+      compile,
+      callbackBuilder,
+      incremental,
+      options,
+      currentSetup,
+      output,
+      outputJarContent,
+      earlyOutput,
+      progress,
+      log,
+      () => false
+    )
+
+  def incrementalCompile(
+      sources: Set[VirtualFile],
+      converter: FileConverter,
+      lookup: Lookup,
+      previous0: CompileAnalysis,
+      current: ReadStamps,
+      compile: (
+          Set[VirtualFile],
+          DependencyChanges,
+          xsbti.AnalysisCallback,
+          XClassFileManager
+      ) => Unit,
+      callbackBuilder: AnalysisCallback.Builder,
+      incremental: IncrementalCommon,
+      options: IncOptions,
+      currentSetup: MiniSetup,
+      output: Output,
+      outputJarContent: JarUtils.OutputJarContent,
+      earlyOutput: Option[Output],
+      progress: Option[CompileProgress],
+      log: sbt.util.Logger,
+      earlyOutputWritten: () => Boolean
   )(implicit equivS: Equiv[XStamp]): (Boolean, Analysis) = {
     log.debug("IncrementalCompile.incrementalCompile")
     val previous = previous0 match { case a: Analysis => a }
@@ -414,22 +458,46 @@ object Incremental {
     val hasSubprojectChange = initialChanges.external.apiChanges.nonEmpty
     val analysis = withClassfileManager(options, converter, output, outputJarContent) {
       classfileManager =>
-        if (hasModified)
-          incremental.cycle(
-            initialInvClasses,
-            initialInvSources,
-            sources,
-            converter,
-            binaryChanges,
-            lookup,
-            previous,
-            doCompile(compile, callbackBuilder, classfileManager),
-            classfileManager,
-            output,
-            1,
-            initialInvSources -- initialInvSources0,
-          )
-        else {
+        if (hasModified) {
+          var rounds = Vector.empty[Set[VirtualFile]]
+          def runCycle(invalidatedClasses: Set[String]): Analysis =
+            incremental.cycle(
+              invalidatedClasses,
+              initialInvSources,
+              sources,
+              converter,
+              binaryChanges,
+              lookup,
+              previous,
+              doCompile(
+                (srcs, changes, callback, cfm) => {
+                  rounds :+= srcs
+                  compile(srcs, changes, callback, cfm)
+                },
+                callbackBuilder,
+                classfileManager
+              ),
+              classfileManager,
+              output,
+              1,
+              initialInvSources -- initialInvSources0,
+            )
+          try runCycle(initialInvClasses)
+          catch {
+            case e: xsbti.CompileFailed
+                if options.oneHopInvalidation && rounds.size == 1 &&
+                  !earlyOutputWritten() =>
+              val bridging =
+                firstRoundRetry(previous, initialInvClasses, rounds.head, sources, options)
+              if (bridging.isEmpty) throw e
+              incremental.log.debug(s"Cycle 1 retry: bridging classes $bridging")
+              log.info(
+                s"Retrying the first round with unchanged classes added (${bridging.size}): " +
+                  "the errors above may come from their stale class files."
+              )
+              runCycle(initialInvClasses ++ bridging)
+          }
+        } else {
           val analysis =
             if (hasSubprojectChange)
               previous.copy(
@@ -475,6 +543,23 @@ object Incremental {
       compile(srcs, changes, callback, classFileManager)
       callback.getCycleResultOnce
     }
+  }
+
+  /**
+   * The classes to add when round one fails, since their class files may be stale (sbt/zinc#476).
+   * None if that adds no source, or more than `recompileAllFraction` of all sources.
+   */
+  private def firstRoundRetry(
+      previous: Analysis,
+      invalidated: Set[String],
+      firstRound: Set[VirtualFile],
+      allSources: Set[VirtualFile],
+      options: IncOptions,
+  ): Set[String] = {
+    val bridging = IncrementalCommon.bridgingClasses(previous.relations, invalidated)
+    val added = bridging.flatMap(previous.relations.definesClass).map(_.id) -- firstRound.map(_.id)
+    if (added.isEmpty || added.size > allSources.size * options.recompileAllFraction) Set.empty
+    else bridging
   }
 
   // the name of system property that was meant to enable debugging mode of incremental compiler but
@@ -587,6 +672,9 @@ private final class EarlyOutputRollback(
       }
     }
   }
+
+  /** Whether this compile has written its early analysis, and so announced its early output. */
+  def wroteEarlyOutput: Boolean = previousEarlyAnalysis.isDefined
 
   /**
    * A build tool may pass a store that it only writes to, whose `get` throws. Then the early
