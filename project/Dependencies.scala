@@ -70,7 +70,7 @@ object Dependencies:
   val sbinary = "org.scala-sbt" %% "sbinary" % "0.6.0"
   val sjsonNewVersion = "0.15.1"
   val scalaXml = "org.scala-lang.modules" %% "scala-xml" % "2.5.0"
-  val hedgehog = "qa.hedgehog" %% "hedgehog-sbt" % "0.15.1"
+  val hedgehog = "qa.hedgehog" %% "hedgehog-sbt" % "0.16.0"
   val sjsonnew = Def.setting {
     "com.eed3si9n" %% "sjson-new-core" % sjsonNewVersion
   }
